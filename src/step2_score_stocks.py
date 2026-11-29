@@ -16,6 +16,7 @@ from utils import TECH_COLS, SEQ_LEN, find_data_dir, load_and_split_stock, make_
 NEWS_SCORES_CSV = "data/daily_news_scores.csv"
 AGENT1_DIR = "models/agent1"
 OUT_CSV = "data/daily_stock_scores.csv"
+ALIGNED_CSV = "data/aligned_agent_outputs.csv"
 
 
 def main():
@@ -37,6 +38,9 @@ def main():
         try:
             tr, va, te = load_and_split_stock(t_up, data_dir)
             feat_df = pd.concat([tr, va, te], ignore_index=True)
+            # Agent 1 window boundaries, used to flag which rows are out-of-sample for Agent 1
+            tr_end = pd.Timestamp(tr["Date"].max()).normalize()
+            va_end = pd.Timestamp(va["Date"].max()).normalize()
         except Exception:
             continue
 
@@ -75,17 +79,29 @@ def main():
         probs = lstm_model.predict(X_sub, batch_size=512, verbose=0).ravel()
 
         for dt, p, yt in zip(d_sub, probs, y_sub):
+            dt = pd.Timestamp(dt)
             records.append({
                 "ticker": t_up,
-                "date": pd.Timestamp(dt),
+                "date": dt,
                 "prob_up": float(p),
                 "target_up": int(yt),
+                "a1_split": "train" if dt <= tr_end else ("val" if dt <= va_end else "test"),
             })
 
-    stock_scores = pd.DataFrame(records, columns=["ticker", "date", "prob_up", "target_up"])
+    stock_scores = pd.DataFrame(records, columns=["ticker", "date", "prob_up", "target_up", "a1_split"])
     os.makedirs(os.path.dirname(OUT_CSV) or ".", exist_ok=True)
     stock_scores.to_csv(OUT_CSV, index=False)
     print(f"Saved {len(stock_scores):,} daily stock rows -> {OUT_CSV}")
+
+    # Align Agent 1 and Agent 2 outputs on (ticker, date) -> training table for Agent 3
+    aligned = (
+        stock_scores.merge(daily_news[["ticker", "date", "sentiment_score"]], on=["ticker", "date"], how="inner")
+        .dropna(subset=["prob_up", "sentiment_score", "target_up"])
+        .sort_values(["date", "ticker"])
+        .reset_index(drop=True)
+    )
+    aligned.to_csv(ALIGNED_CSV, index=False)
+    print(f"Saved {len(aligned):,} aligned (ticker, date) rows -> {ALIGNED_CSV}")
 
 
 if __name__ == "__main__":

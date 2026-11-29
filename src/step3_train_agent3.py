@@ -1,29 +1,44 @@
+"""Train the Agent 3 signal combiner (Balanced Logistic Regression).
+
+Uses the same protocol as src/eval_metric_logreg.py so the saved model is the
+one evaluated in the report:
+  * chronological 70% train / 15% validation / 15% test split by date
+  * fixed hyper-parameters (C = 1.0, class_weight = "balanced"), no tuning on test data
+  * features: Agent 1 `prob_up` and Agent 2 daily `sentiment_score`
+  * `a1_split` (if present) records whether Agent 1 saw the row in its train/val/test window;
+    all Agent 3 validation and test rows are Agent 1 out-of-sample.
+
+The fitted model is saved to models/agent3/combiner_lr.pkl (plain pickle, as read by
+src/app.py) and the validation/test metrics to models/agent3/metrics.json.
+"""
 import json
 import os
-import sys
+import pickle
+
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, recall_score, roc_auc_score
-
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-SRC_DIR = os.path.join(PROJECT_ROOT, "src")
-for p in (PROJECT_ROOT, SRC_DIR):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from src.combiner_agent import DEFAULT_MODEL_PATH, save_combiner
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    recall_score,
+    roc_auc_score,
+)
 
 ALIGNED_CSV = "data/aligned_agent_outputs.csv"
+MODEL_OUT = "models/agent3/combiner_lr.pkl"
 METRICS_OUT = "models/agent3/metrics.json"
-CANDIDATE_CS = [1.0, 0.1, 0.01]
-CANDIDATE_WEIGHTS = [None, "balanced"]
+FEATURES = ["prob_up", "sentiment_score"]
+C = 1.0
+CLASS_WEIGHT = "balanced"
+THRESHOLD = 0.50
 
 
-def eval_predictions(y_true: np.ndarray, probs: np.ndarray, threshold: float = 0.5) -> dict:
+def eval_predictions(y_true: np.ndarray, probs: np.ndarray, threshold: float = THRESHOLD) -> dict:
     preds = (probs >= threshold).astype(int)
     auc = float(roc_auc_score(y_true, probs)) if len(np.unique(y_true)) > 1 else float("nan")
     return {
+        "n": int(len(y_true)),
         "accuracy": float(accuracy_score(y_true, preds)),
         "auc": auc,
         "f1": float(f1_score(y_true, preds, zero_division=0)),
@@ -35,67 +50,63 @@ def eval_predictions(y_true: np.ndarray, probs: np.ndarray, threshold: float = 0
     }
 
 
-def main():
-    aligned = pd.read_csv(ALIGNED_CSV, parse_dates=["date"])
-    aligned = aligned.sort_values(["date", "ticker"]).reset_index(drop=True)
-    if len(aligned) < 10:
-        raise RuntimeError(f"Only {len(aligned)} aligned rows found; need at least 10.")
+def main() -> None:
+    df = pd.read_csv(ALIGNED_CSV)
+    if "date" in df.columns:
+        df = df.sort_values("date").reset_index(drop=True)
+    df = df.dropna(subset=FEATURES + ["target_up"]).reset_index(drop=True)
+    if len(df) < 10:
+        raise RuntimeError(f"Only {len(df)} aligned rows found; need at least 10.")
 
-    split = int(len(aligned) * 0.80)
-    train_df, test_df = aligned.iloc[:split], aligned.iloc[split:]
+    y = (df["target_up"].to_numpy(dtype=float) > 0).astype(int)
+    X = df[FEATURES].to_numpy(dtype=float)
 
-    X_train = train_df[["prob_up", "sentiment_score"]].to_numpy()
-    y_train = train_df["target_up"].to_numpy()
-    X_test = test_df[["prob_up", "sentiment_score"]].to_numpy()
-    y_test = test_df["target_up"].to_numpy()
+    n = len(df)
+    i1, i2 = int(0.70 * n), int(0.85 * n)
+    X_train, y_train = X[:i1], y[:i1]
+    X_val, y_val = X[i1:i2], y[i1:i2]
+    X_test, y_test = X[i2:], y[i2:]
+    print(f"Aligned rows: {n} | train={len(y_train)}, val={len(y_val)}, test={len(y_test)}")
 
-    a1_metrics = eval_predictions(y_test, test_df["prob_up"].to_numpy(), threshold=0.5)
-    print(
-        f"Agent 1 Alone -> Acc: {a1_metrics['accuracy']:.4f} | AUC: {a1_metrics['auc']:.4f} | "
-        f"Macro F1: {a1_metrics['macro_f1']:.4f} | DOWN Rec: {a1_metrics['down_recall']:.4f} | "
-        f"Pred UP%: {a1_metrics['pred_up_rate']:.1%}"
-    )
+    # Leakage diagnostic: in which Agent 1 window (train/val/test) does each row fall?
+    a1_windows = None
+    if "a1_split" in df.columns:
+        a1_windows = {
+            name: df["a1_split"].iloc[sl].value_counts().to_dict()
+            for name, sl in (("agent3_train", slice(0, i1)), ("agent3_val", slice(i1, i2)), ("agent3_test", slice(i2, n)))
+        }
+        for name, counts in a1_windows.items():
+            print(f"  {name}: Agent 1 window counts = {counts}")
 
-    best_score = -1.0
-    best_bundle = None
+    clf = LogisticRegression(C=C, class_weight=CLASS_WEIGHT, max_iter=1000)
+    clf.fit(X_train, y_train)
 
-    for cw in CANDIDATE_WEIGHTS:
-        for c_val in CANDIDATE_CS:
-            clf = LogisticRegression(C=c_val, class_weight=cw, max_iter=1000, random_state=42)
-            clf.fit(X_train, y_train)
-            probs = clf.predict_proba(X_test)[:, 1]
-            m = eval_predictions(y_test, probs, threshold=0.5)
-            m.update({
-                "C": c_val,
-                "class_weight": cw if cw is not None else "none",
-                "coef_agent1": float(clf.coef_[0][0]),
-                "coef_agent2": float(clf.coef_[0][1]),
-                "intercept": float(clf.intercept_[0]),
-                "agent1_accuracy": a1_metrics["accuracy"],
-                "agent1_auc": a1_metrics["auc"],
-            })
-            print(
-                f"C={c_val:<4} cw={str(cw):<8} -> "
-                f"Acc: {m['accuracy']:.4f} | AUC: {m['auc']:.4f} | Macro F1: {m['macro_f1']:.4f} | "
-                f"DOWN Rec: {m['down_recall']:.4f} | UP Rec: {m['up_recall']:.4f} | "
-                f"Pred UP%: {m['pred_up_rate']:.1%} | "
-                f"w1={m['coef_agent1']:+.4f}, w2={m['coef_agent2']:+.4f}, b={m['intercept']:+.4f}"
-            )
-            rank_key = np.nan_to_num(m["auc"], nan=-1.0) + m["macro_f1"]
-            if rank_key > best_score:
-                best_score = rank_key
-                best_bundle = (clf, m)
+    metrics = {
+        "split": "chronological 70/15/15",
+        "C": C,
+        "class_weight": CLASS_WEIGHT,
+        "threshold": THRESHOLD,
+        "coef_agent1": float(clf.coef_[0][0]),
+        "coef_agent2": float(clf.coef_[0][1]),
+        "intercept": float(clf.intercept_[0]),
+        "validation": eval_predictions(y_val, clf.predict_proba(X_val)[:, 1]),
+        "test": eval_predictions(y_test, clf.predict_proba(X_test)[:, 1]),
+        "agent1_only_test": eval_predictions(y_test, X_test[:, 0]),
+        "agent1_window_counts": a1_windows,
+    }
 
-    best_clf, best_metrics = best_bundle
-    saved_path = save_combiner(best_clf, DEFAULT_MODEL_PATH)
-    os.makedirs(os.path.dirname(METRICS_OUT) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(MODEL_OUT), exist_ok=True)
+    with open(MODEL_OUT, "wb") as f:
+        pickle.dump(clf, f)
     with open(METRICS_OUT, "w") as f:
-        json.dump(best_metrics, f, indent=2)
+        json.dump(metrics, f, indent=2)
 
-    print(
-        f"\nSaved best model (C={best_metrics['C']}, class_weight={best_metrics['class_weight']}) "
-        f"-> {saved_path} | metrics -> {METRICS_OUT}"
-    )
+    print(f"w_prob_up={metrics['coef_agent1']:.6f}, w_sentiment={metrics['coef_agent2']:.6f}, "
+          f"intercept={metrics['intercept']:.6f}")
+    for name in ("validation", "test"):
+        m = metrics[name]
+        print(f"{name:10s} n={m['n']} acc={m['accuracy']:.4f} auc={m['auc']:.4f} macro_f1={m['macro_f1']:.4f}")
+    print(f"Saved model -> {MODEL_OUT} | metrics -> {METRICS_OUT}")
 
 
 if __name__ == "__main__":

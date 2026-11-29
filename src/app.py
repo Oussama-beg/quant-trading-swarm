@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, timedelta
 from typing import List, Optional, Tuple
 
+import joblib
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -12,6 +13,8 @@ from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import yfinance as yf
+
+from utils import SEQ_LEN, TECH_COLS
 
 try:
     import torch
@@ -115,6 +118,25 @@ def compute_technical_features(df: pd.DataFrame) -> pd.DataFrame:
     ema_12 = close.ewm(span=12, adjust=False).mean()
     ema_26 = close.ewm(span=26, adjust=False).mean()
     out["MACD"] = ema_12 - ema_26
+
+    # Agent 1 (LSTM) model inputs: same definitions as utils.load_and_split_stock (prefixed "A1_")
+    ma5 = close.rolling(5).mean()
+    ma20 = close.rolling(20).mean()
+    wilder_gain = delta.clip(lower=0.0).ewm(alpha=1 / 14, adjust=False).mean()
+    wilder_loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / 14, adjust=False).mean()
+    macd_signal = out["MACD"].ewm(span=9, adjust=False).mean()
+    a1 = {
+        "Return": close.pct_change(),
+        "Close_MA5_Ratio": close / ma5 - 1.0,
+        "Close_MA20_Ratio": close / ma20 - 1.0,
+        "MA5_MA20_Ratio": ma5 / ma20 - 1.0,
+        "Daily_Spread": (out["High"] - out["Low"]) / close,
+        "RSI_14": (100.0 - 100.0 / (1.0 + wilder_gain / wilder_loss)) / 100.0,
+        "MACD_Norm": out["MACD"] / close,
+        "MACD_Hist_Norm": (out["MACD"] - macd_signal) / close,
+    }
+    for name in TECH_COLS:
+        out[f"A1_{name}"] = a1[name]
     return out
 
 
@@ -131,10 +153,13 @@ def load_lstm_agent():
             model = None
     if os.path.exists(scaler_path):
         try:
-            with open(scaler_path, "rb") as f:
-                scaler = pickle.load(f)
+            scaler = joblib.load(scaler_path)  # saved with joblib by the Agent 1 notebook
         except Exception:
-            scaler = None
+            try:
+                with open(scaler_path, "rb") as f:
+                    scaler = pickle.load(f)
+            except Exception:
+                scaler = None
     return model, scaler
 
 
@@ -166,27 +191,34 @@ def load_combiner_model():
     if not os.path.exists(path):
         return None
     try:
-        with open(path, "rb") as f:
-            return pickle.load(f)
+        return joblib.load(path)
     except Exception:
-        return None
-
-
-def predict_agent1(feat_df: pd.DataFrame) -> float:
-    if feat_df.empty:
-        return 0.5
-    model, scaler = load_lstm_agent()
-    feature_cols = ["Open", "High", "Low", "Close", "Volume", "MA_5", "MA_20", "Return_1d", "Return_5d", "RSI_14", "MACD"]
-    avail_cols = [c for c in feature_cols if c in feat_df.columns]
-
-    if model is not None and scaler is not None and len(feat_df) >= 20 and len(avail_cols) == len(feature_cols):
         try:
-            window = feat_df[feature_cols].tail(20).to_numpy(dtype=np.float32)
-            scaled = scaler.transform(window).reshape(1, 20, len(feature_cols))
-            pred = float(np.squeeze(model.predict(scaled, verbose=0)))
-            return float(np.clip(pred, 0.0, 1.0))
+            with open(path, "rb") as f:
+                return pickle.load(f)
         except Exception:
-            pass
+            return None
+
+
+def predict_agent1(feat_df: pd.DataFrame) -> Tuple[float, str]:
+    """Return (P(up), source) where source is "LSTM" or "heuristic" (fallback)."""
+    if feat_df.empty:
+        return 0.5, "heuristic"
+    model, scaler = load_lstm_agent()
+    a1_cols = [f"A1_{c}" for c in TECH_COLS]
+
+    if model is not None and scaler is not None and all(c in feat_df.columns for c in a1_cols):
+        valid = feat_df[a1_cols].replace([np.inf, -np.inf], np.nan).dropna()
+        if len(valid) >= SEQ_LEN:
+            try:
+                window = valid.tail(SEQ_LEN).copy()
+                window.columns = TECH_COLS  # names/order the scaler was fitted with
+                scaled = np.clip(scaler.transform(window), -5, 5).astype(np.float32)
+                scaled = scaled.reshape(1, SEQ_LEN, len(TECH_COLS))
+                pred = float(np.squeeze(model.predict(scaled, verbose=0)))
+                return float(np.clip(pred, 0.0, 1.0)), "LSTM"
+            except Exception:
+                pass
 
     # Fallback technical score when Keras/scaler artifacts are absent
     last = feat_df.iloc[-1]
@@ -195,7 +227,7 @@ def predict_agent1(feat_df: pd.DataFrame) -> float:
     rsi = float(last.get("RSI_14", 50.0))
     rsi_tilt = (50.0 - rsi) / 250.0 if rsi < 35.0 else (rsi - 50.0) / 300.0
     prob = 0.50 + r1 + r5 + float(np.clip(rsi_tilt, -0.15, 0.15))
-    return float(np.clip(prob, 0.01, 0.99))
+    return float(np.clip(prob, 0.01, 0.99)), "heuristic"
 
 
 def score_agent2(headlines: List[Tuple[str, str]]) -> Tuple[float, pd.DataFrame]:
@@ -266,7 +298,7 @@ def predict_agent3(prob_up: float, sentiment_score: float) -> float:
             return float(np.clip(combiner.predict_proba(x)[0, 1], 0.0, 1.0))
         except Exception:
             pass
-    z = (0.6175 * prob_up) + (0.1340 * sentiment_score) - 0.3022
+    z = (0.7209 * prob_up) + (0.1079 * sentiment_score) - 0.3493  # coefficients of models/agent3/combiner_lr.pkl
     return float(1.0 / (1.0 + np.exp(-z)))
 
 
@@ -490,7 +522,13 @@ if market_df.empty:
     )
     st.stop()
 
-prob_up = predict_agent1(market_df)
+prob_up, a1_source = predict_agent1(market_df)
+if a1_source != "LSTM":
+    st.warning(
+        "Agent 1 LSTM could not be run (model/scaler or TensorFlow unavailable, or fewer than "
+        f"{SEQ_LEN} valid trading days). Showing a simple technical-indicator heuristic instead; "
+        "it is NOT the trained model."
+    )
 sentiment_score, headlines_df = score_agent2(active_headlines)
 combined_prob = predict_agent3(prob_up, sentiment_score)
 
